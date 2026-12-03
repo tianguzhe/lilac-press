@@ -4,12 +4,19 @@ use std::{
 };
 
 use gpui::{
-    App, ClickEvent, Context, Div, ExternalPaths, FontWeight, Hsla, Image, ImageFormat,
+    App, ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, Hsla, Image, ImageFormat,
     SharedString, Stateful, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
     rgb, uniform_list,
 };
 
 use super::{Compressor, Entry, FileResult, Mode, Picker, Quality, format_bytes};
+
+#[cfg(target_os = "macos")]
+const MONO_FONT: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO_FONT: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO_FONT: &str = "monospace";
 
 // White surfaces with Catppuccin Latte accents.
 const WHITE: u32 = 0xffffff;
@@ -87,7 +94,7 @@ impl Render for Compressor {
 impl Compressor {
     fn queue(&self, cx: &Context<Self>) -> impl IntoElement {
         let count = self.entries.len();
-        let bytes = self.entries.iter().map(|entry| entry.bytes).sum();
+        let bytes = self.total_bytes;
         let can_edit = !self.busy;
         card()
             .flex_1()
@@ -138,6 +145,8 @@ impl Compressor {
                                     can_edit,
                                     cx.listener(|view, _, _, cx| {
                                         view.entries.clear();
+                                        view.refresh_summary();
+                                        view.refresh_destination_exists(cx);
                                         view.message.clear();
                                         cx.notify();
                                     }),
@@ -216,6 +225,10 @@ impl Compressor {
             }
             None => ("等待压缩".to_string(), MUTED, entry.bytes, None, None),
         };
+        let reveal_target = match &entry.result {
+            Some(FileResult::Processed { output, .. }) => Some(output.clone()),
+            _ => None,
+        };
         columns()
             .id(("file", index))
             .w_full()
@@ -225,11 +238,16 @@ impl Compressor {
             .hover(|row| row.bg(rgb(CANVAS)))
             .child(
                 div()
+                    .id(("file-info", index))
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when_some(reveal_target, |info, path| {
+                        info.cursor_pointer()
+                            .on_click(move |_, _, cx| cx.reveal_path(&path))
+                    })
                     .child(
                         div()
                             .w(px(40.))
@@ -274,12 +292,15 @@ impl Compressor {
                     ),
             )
             .child(
-                button(
+                button_with_id(
+                    ("remove", index),
                     "移除",
                     ButtonStyle::Quiet,
                     !self.busy,
                     cx.listener(move |view, _, _, cx| {
                         view.entries.remove(index);
+                        view.refresh_summary();
+                        view.refresh_destination_exists(cx);
                         view.message.clear();
                         cx.notify();
                     }),
@@ -390,6 +411,7 @@ impl Compressor {
                                     can_edit,
                                     cx.listener(move |view, _, _, cx| {
                                         view.in_place = in_place;
+                                        view.refresh_destination_exists(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -430,7 +452,10 @@ impl Compressor {
                                         }),
                                     ))
                                     .when_some(
-                                        destination.filter(|dir| dir.is_dir()),
+                                        destination.filter(|dir| {
+                                            self.destination_exists
+                                                && self.checked_destination.as_ref() == Some(dir)
+                                        }),
                                         |row, dir| {
                                             row.child(button(
                                                 "显示目录",
@@ -464,19 +489,32 @@ impl Compressor {
             )
             .child(
                 div().p_4().border_t_1().border_color(rgb(BORDER)).child(
-                    button(
-                        if self.busy {
-                            "处理中…"
-                        } else {
-                            "开始压缩"
-                        },
-                        ButtonStyle::Primary,
-                        can_edit && !self.entries.is_empty(),
-                        cx.listener(|view, _, window, cx| {
-                            window.blur();
-                            view.start(cx);
-                        }),
-                    )
+                    if self.cancel.is_some() {
+                        button(
+                            if self.cancelling {
+                                "正在取消…"
+                            } else {
+                                "取消压缩"
+                            },
+                            ButtonStyle::Secondary,
+                            !self.cancelling,
+                            cx.listener(|view, _, _, cx| view.cancel_batch(cx)),
+                        )
+                    } else {
+                        button(
+                            if self.busy {
+                                "读取中…"
+                            } else {
+                                "开始压缩"
+                            },
+                            ButtonStyle::Primary,
+                            can_edit && !self.entries.is_empty(),
+                            cx.listener(|view, _, window, cx| {
+                                window.blur();
+                                view.start(cx);
+                            }),
+                        )
+                    }
                     .w_full()
                     .h(px(38.)),
                 ),
@@ -520,9 +558,18 @@ impl Compressor {
     }
 
     fn footer(&self) -> impl IntoElement {
-        let stats = BatchStats::from_entries(&self.entries);
+        let stats = &self.stats;
+        let progress = (self.cancel.is_some() && self.total_to_process > 0)
+            .then(|| (self.processed_count as f32 / self.total_to_process as f32).clamp(0., 1.));
         let status = if !self.message.is_empty() {
-            self.message.clone()
+            if self.cancel.is_some() && stats.completed + stats.skipped + stats.failed > 0 {
+                format!(
+                    "{} · 已转换 {} · 跳过 {} · 失败 {}",
+                    self.message, stats.completed, stats.skipped, stats.failed
+                )
+            } else {
+                self.message.clone()
+            }
         } else if stats.completed + stats.skipped + stats.failed > 0 {
             format!(
                 "已转换 {} · 跳过 {} · 失败 {}",
@@ -535,43 +582,57 @@ impl Compressor {
         };
 
         div()
-            .px_6()
-            .py_3()
-            .min_h(px(52.))
             .bg(rgb(WHITE))
             .border_t_1()
             .border_color(rgb(BORDER))
             .flex()
-            .items_center()
-            .gap_4()
+            .flex_col()
+            .when_some(progress, |footer, ratio| {
+                footer.child(
+                    div()
+                        .w_full()
+                        .h(px(3.))
+                        .bg(rgb(WELL))
+                        .child(div().h_full().w(gpui::relative(ratio)).bg(rgb(ACCENT))),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .px_6()
+                    .py_3()
+                    .min_h(px(52.))
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(title(status, 13.).truncate())
-                    .when(stats.completed > 0, |status| {
-                        status.child(muted(format!(
-                            "{} → {}",
-                            format_bytes(stats.original),
-                            format_bytes(stats.output),
-                        )))
-                    }),
-            )
-            .when_some(
-                Reduction::between(stats.original, stats.output),
-                |bar, rate| {
-                    bar.child(
+                    .items_center()
+                    .gap_4()
+                    .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(muted("总压缩率"))
-                            .child(rate.badge()),
+                            .flex_col()
+                            .gap_1()
+                            .child(title(status, 13.).truncate())
+                            .when(stats.completed > 0, |status| {
+                                status.child(muted(format!(
+                                    "{} → {}",
+                                    format_bytes(stats.original),
+                                    format_bytes(stats.output),
+                                )))
+                            }),
                     )
-                },
+                    .when_some(
+                        Reduction::between(stats.original, stats.output),
+                        |bar, rate| {
+                            bar.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted("总压缩率"))
+                                    .child(rate.badge()),
+                            )
+                        },
+                    ),
             )
     }
 }
@@ -611,33 +672,37 @@ fn empty_queue() -> Div {
 }
 
 #[derive(Default)]
-struct BatchStats {
-    completed: usize,
-    skipped: usize,
-    failed: usize,
-    original: u64,
-    output: u64,
+pub(super) struct BatchStats {
+    pub(super) completed: usize,
+    pub(super) skipped: usize,
+    pub(super) failed: usize,
+    pub(super) original: u64,
+    pub(super) output: u64,
 }
 
 impl BatchStats {
-    fn from_entries(entries: &[Entry]) -> Self {
+    pub(super) fn from_entries(entries: &[Entry]) -> Self {
         let mut stats = Self::default();
         for result in entries.iter().filter_map(|entry| entry.result.as_ref()) {
-            match result {
-                FileResult::Processed {
-                    original_bytes,
-                    output_bytes,
-                    ..
-                } => {
-                    stats.completed += 1;
-                    stats.original += original_bytes;
-                    stats.output += output_bytes;
-                }
-                FileResult::Skipped { .. } => stats.skipped += 1,
-                FileResult::Failed { .. } => stats.failed += 1,
-            }
+            stats.record(result);
         }
         stats
+    }
+
+    pub(super) fn record(&mut self, result: &FileResult) {
+        match result {
+            FileResult::Processed {
+                original_bytes,
+                output_bytes,
+                ..
+            } => {
+                self.completed += 1;
+                self.original += original_bytes;
+                self.output += output_bytes;
+            }
+            FileResult::Skipped { .. } => self.skipped += 1,
+            FileResult::Failed { .. } => self.failed += 1,
+        }
     }
 }
 
@@ -665,7 +730,7 @@ impl Reduction {
 
     fn badge(self) -> Div {
         let (label, foreground) = self.label_and_color();
-        badge(label, foreground).font_family("Menlo")
+        badge(label, foreground).font_family(MONO_FONT)
     }
 }
 
@@ -757,6 +822,16 @@ fn button(
     enabled: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    button_with_id(label, label, style, enabled, click)
+}
+
+fn button_with_id(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    style: ButtonStyle,
+    enabled: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let (background, foreground, border, hover) = match style {
         ButtonStyle::Primary => (ACCENT, WHITE, ACCENT, ACCENT_HOVER),
         ButtonStyle::Secondary => (WHITE, INK, CONTROL_BORDER, WELL),
@@ -772,7 +847,7 @@ fn button(
         (background, DISABLED, border)
     };
     div()
-        .id(label)
+        .id(id)
         .flex()
         .items_center()
         .justify_center()

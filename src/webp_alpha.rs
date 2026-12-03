@@ -70,31 +70,27 @@ fn alpha_payload(webp: &[u8]) -> Option<Range<usize>> {
 }
 
 fn encode_alpha(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
-    let alpha: Vec<_> = rgba
-        .as_chunks::<4>()
-        .0
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.len() != width.checked_mul(height)? {
+        return None;
+    }
+    let partial = pixels
         .iter()
-        .map(|pixel| pixel[3])
-        .collect();
-    let partial = alpha
-        .iter()
-        .filter(|&&value| value > 0 && value < 255)
+        .filter(|pixel| pixel[3] > 0 && pixel[3] < 255)
         .count();
     // Direct encoding favors hard masks. The gradient filter reduces residuals for
     // masks with enough intermediate opacity, such as antialiased rounded edges.
-    let use_gradient = partial >= alpha.len().div_ceil(1024);
-    let green: Vec<_> = alpha
-        .iter()
-        .enumerate()
-        .flat_map(|(i, &opacity)| {
-            let prediction = if use_gradient {
-                predict_gradient(&alpha, width, i)
-            } else {
-                0
-            };
-            [0, opacity.wrapping_sub(prediction), 0, 255]
-        })
-        .collect();
+    let use_gradient = partial >= pixels.len().div_ceil(1024);
+    let mut green = Vec::with_capacity(rgba.len());
+    for (i, pixel) in pixels.iter().enumerate() {
+        let opacity = pixel[3];
+        let prediction = if use_gradient {
+            predict_gradient(pixels, width, i)
+        } else {
+            0
+        };
+        green.extend_from_slice(&[0, opacity.wrapping_sub(prediction), 0, 255]);
+    }
     let config = LosslessEncodingConfig {
         z_level: u8::from(use_gradient),
     };
@@ -110,17 +106,17 @@ fn encode_alpha(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-fn predict_gradient(alpha: &[u8], width: usize, index: usize) -> u8 {
+fn predict_gradient(pixels: &[[u8; 4]], width: usize, index: usize) -> u8 {
     if index == 0 {
         0
     } else if index < width {
-        alpha[index - 1]
+        pixels[index - 1][3]
     } else if index.is_multiple_of(width) {
-        alpha[index - width]
+        pixels[index - width][3]
     } else {
-        let left = i16::from(alpha[index - 1]);
-        let above = i16::from(alpha[index - width]);
-        let diagonal = i16::from(alpha[index - width - 1]);
+        let left = i16::from(pixels[index - 1][3]);
+        let above = i16::from(pixels[index - width][3]);
+        let diagonal = i16::from(pixels[index - width - 1][3]);
         (left + above - diagonal).clamp(0, 255) as u8
     }
 }

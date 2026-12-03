@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod batch;
 mod ui;
 mod webp_encoding;
@@ -6,9 +8,20 @@ use gpui::{
     AppContext, Application, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    future::poll_fn,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Poll, Waker},
+    time::Duration,
+};
 
-use batch::{Batch, Entry, FileResult, compress_batch, scan_paths};
+use batch::{Batch, Entry, FileResult, compress_batch_stream, scan_paths};
+use ui::BatchStats;
 use webp_encoding::{Mode, Quality};
 
 const DEFAULT_MIN_SIZE_KB: u64 = 20;
@@ -20,9 +33,94 @@ enum Picker {
     Destination,
 }
 
+struct StreamState<T> {
+    items: VecDeque<T>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+struct StreamSender<T> {
+    state: Arc<Mutex<StreamState<T>>>,
+}
+
+impl<T> StreamSender<T> {
+    fn send(&self, item: T) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.items.push_back(item);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<T> Drop for StreamSender<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct StreamReceiver<T> {
+    state: Arc<Mutex<StreamState<T>>>,
+}
+
+impl<T> StreamReceiver<T> {
+    async fn recv_batch(&self) -> Option<Vec<T>> {
+        poll_fn(|cx| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.items.is_empty() {
+                return Poll::Ready(Some(state.items.drain(..).collect()));
+            }
+            if state.closed {
+                return Poll::Ready(None);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+fn stream_channel<T>() -> (StreamSender<T>, StreamReceiver<T>) {
+    let state = Arc::new(Mutex::new(StreamState {
+        items: VecDeque::new(),
+        closed: false,
+        waker: None,
+    }));
+    (
+        StreamSender {
+            state: Arc::clone(&state),
+        },
+        StreamReceiver { state },
+    )
+}
+
 struct Compressor {
     entries: Vec<Entry>,
+    total_bytes: u64,
+    stats: BatchStats,
     output_dir: Option<PathBuf>,
+    checked_destination: Option<PathBuf>,
+    destination_exists: bool,
+    destination_check_task: Option<Task<()>>,
     in_place: bool,
     threshold: String,
     threshold_focus: FocusHandle,
@@ -31,7 +129,19 @@ struct Compressor {
     replace_threshold: bool,
     perceptual_quality: Quality,
     busy: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    cancelling: bool,
+    processed_count: usize,
+    total_to_process: usize,
     message: String,
+}
+
+impl Drop for Compressor {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Compressor {
@@ -43,12 +153,20 @@ impl Compressor {
             view.threshold_caret_task = None;
             view.threshold_caret_visible = false;
             view.replace_threshold = false;
+            if view.threshold.is_empty() {
+                view.threshold.push('0');
+            }
             cx.notify();
         })
         .detach();
         Self {
             entries: Vec::new(),
+            total_bytes: 0,
+            stats: BatchStats::default(),
             output_dir: None,
+            checked_destination: None,
+            destination_exists: false,
+            destination_check_task: None,
             in_place: false,
             threshold: DEFAULT_MIN_SIZE_KB.to_string(),
             threshold_focus,
@@ -57,8 +175,46 @@ impl Compressor {
             replace_threshold: false,
             perceptual_quality: Quality::Balanced,
             busy: false,
+            cancel: None,
+            cancelling: false,
+            processed_count: 0,
+            total_to_process: 0,
             message: String::new(),
         }
+    }
+
+    fn refresh_summary(&mut self) {
+        self.total_bytes = self.entries.iter().map(|entry| entry.bytes).sum();
+        self.stats = BatchStats::from_entries(&self.entries);
+    }
+
+    fn refresh_destination_exists(&mut self, cx: &mut Context<Self>) {
+        let Some(destination) = self.destination() else {
+            self.destination_check_task = None;
+            self.checked_destination = None;
+            self.destination_exists = false;
+            return;
+        };
+        if self.checked_destination.as_ref() != Some(&destination) {
+            self.destination_exists = false;
+        }
+        let check = cx
+            .background_executor()
+            .spawn(async move { (destination.clone(), destination.is_dir()) });
+        self.destination_check_task = Some(cx.spawn(async move |view, cx| {
+            let (checked_dir, exists) = check.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.destination().as_ref() == Some(&checked_dir) {
+                    let changed = view.checked_destination.as_ref() != Some(&checked_dir)
+                        || view.destination_exists != exists;
+                    view.checked_destination = Some(checked_dir);
+                    view.destination_exists = exists;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     fn destination(&self) -> Option<PathBuf> {
@@ -92,8 +248,14 @@ impl Compressor {
         cx.spawn(async move |view, cx| match paths.await {
             Ok(Ok(Some(paths))) => {
                 let _ = view.update(cx, |view, cx| {
+                    if view.busy {
+                        return;
+                    }
                     if matches!(picker, Picker::Destination) {
                         view.output_dir = paths.into_iter().next();
+                        view.checked_destination = None;
+                        view.destination_exists = false;
+                        view.refresh_destination_exists(cx);
                         cx.notify();
                     } else {
                         view.add_paths(paths, cx);
@@ -137,6 +299,8 @@ impl Compressor {
                 );
                 let added = view.entries.len() - previous;
                 view.busy = false;
+                view.refresh_summary();
+                view.refresh_destination_exists(cx);
                 view.message = if inaccessible > 0 {
                     format!("新增 {added} 张 · {inaccessible} 个路径无法读取")
                 } else if added == 0 {
@@ -195,6 +359,23 @@ impl Compressor {
                 return;
             }
             "a" if key.modifiers.platform || key.modifiers.control => self.replace_threshold = true,
+            "v" if key.modifiers.platform || key.modifiers.control => {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let digits: String =
+                        text.chars().filter(char::is_ascii_digit).take(9).collect();
+                    if !digits.is_empty() {
+                        let normalized = digits.trim_start_matches('0');
+                        self.threshold = if normalized.is_empty() {
+                            "0".to_string()
+                        } else {
+                            normalized.to_string()
+                        };
+                        self.replace_threshold = false;
+                    }
+                }
+            }
             "backspace" | "delete" => {
                 if self.replace_threshold {
                     self.threshold.clear();
@@ -239,28 +420,104 @@ impl Compressor {
             min_size_bytes: self.threshold.parse::<u64>().unwrap_or_default() * 1024,
             perceptual_quality: self.perceptual_quality,
         };
+        let total = batch.files.len();
         self.entries
             .iter_mut()
             .for_each(|entry| entry.result = None);
+        self.refresh_summary();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.busy = true;
-        self.message = format!("正在处理 {} 张图片…", self.entries.len());
+        self.cancel = Some(Arc::clone(&cancel));
+        self.cancelling = false;
+        self.processed_count = 0;
+        self.total_to_process = total;
+        self.message = format!("正在处理 0 / {total}…");
         cx.notify();
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { compress_batch(&batch) });
+        let in_place = batch.in_place;
+        let (sender, receiver) = stream_channel();
+        let worker_cancel = Arc::clone(&cancel);
+        cx.background_executor()
+            .spawn(async move {
+                compress_batch_stream(&batch, &worker_cancel, |index, item| {
+                    sender.send((index, item));
+                });
+            })
+            .detach();
         cx.spawn(async move |view, cx| {
-            let response = task.await;
-            let _ = view.update(cx, |view, cx| {
-                view.busy = false;
-                for (entry, item) in view.entries.iter_mut().zip(response) {
-                    entry.result = Some(item);
+            while let Some(updates) = receiver.recv_batch().await {
+                let updated = view.update(cx, |view, cx| {
+                    for (index, item) in updates {
+                        if let Some(entry) = view.entries.get_mut(index) {
+                            if in_place
+                                && let FileResult::Processed {
+                                    ref output,
+                                    output_bytes,
+                                    ..
+                                } = item
+                            {
+                                view.total_bytes = view
+                                    .total_bytes
+                                    .saturating_sub(entry.bytes)
+                                    .saturating_add(output_bytes);
+                                entry.path = output.clone();
+                                entry.bytes = output_bytes;
+                            }
+                            view.stats.record(&item);
+                            entry.result = Some(item);
+                            view.processed_count += 1;
+                        }
+                    }
+                    view.message = if view.cancelling {
+                        format!(
+                            "正在取消… 已处理 {} / {}",
+                            view.processed_count, view.total_to_process
+                        )
+                    } else {
+                        format!(
+                            "正在处理 {} / {}…",
+                            view.processed_count, view.total_to_process
+                        )
+                    };
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
                 }
-                view.message.clear();
+            }
+            let _ = view.update(cx, |view, cx| {
+                let was_cancelled = cancel.load(Ordering::Relaxed);
+                let completed = view.processed_count;
+                let total = view.total_to_process;
+                view.busy = false;
+                view.cancel = None;
+                view.cancelling = false;
+                view.processed_count = 0;
+                view.total_to_process = 0;
+                view.refresh_summary();
+                view.refresh_destination_exists(cx);
+                view.message = if was_cancelled && completed < total {
+                    format!("已取消 · 已完成 {completed} / {total} 张")
+                } else {
+                    String::new()
+                };
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn cancel_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.cancelling = true;
+            self.message = format!(
+                "正在取消… 已处理 {} / {}",
+                self.processed_count, self.total_to_process
+            );
+            cx.notify();
+        }
     }
 }
 

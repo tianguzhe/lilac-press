@@ -9,6 +9,11 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -99,76 +104,166 @@ fn image_extension(path: &Path) -> bool {
                     | "dib"
                     | "tif"
                     | "tiff"
-                    | "avif"
-                    | "heic"
-                    | "heif"
                     | "ico"
-                    | "icns"
-                    | "jp2"
-                    | "j2k"
-                    | "jxl"
-                    | "psd"
                     | "tga"
                     | "ppm"
                     | "pgm"
                     | "pbm"
                     | "pnm"
-                    | "pcx"
-                    | "dds"
                     | "qoi"
             )
         })
 }
 
-pub(super) fn compress_batch(batch: &Batch) -> Vec<FileResult> {
-    if !batch.in_place
-        && let Err(error) = fs::create_dir_all(&batch.output_dir)
-    {
-        return batch
-            .files
-            .iter()
-            .map(|_| FileResult::Failed {
-                reason: format!("无法创建输出目录：{error}"),
-            })
-            .collect();
+// Cap concurrent decoded-image working memory (~1 GiB) to avoid OOM/swap
+// when processing many high-resolution images on high-core-count machines.
+const MAX_CONCURRENT_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+// Approximate peak bytes per pixel across decode, alpha optimization, and quality check.
+const ESTIMATED_PEAK_BYTES_PER_PIXEL: u64 = 16;
+
+struct MemoryBudget {
+    limit: u64,
+    in_use: Mutex<u64>,
+    available: Condvar,
+}
+
+impl MemoryBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            in_use: Mutex::new(0),
+            available: Condvar::new(),
+        }
     }
 
-    let conflicts = if batch.in_place {
-        in_place_conflicts(&batch.files)
-    } else {
-        HashSet::new()
-    };
-    batch
-        .files
-        .par_iter()
-        .map(|source| {
-            if conflicts.contains(source) {
-                return FileResult::Skipped {
-                    reason: "原地输出与队列中的图片重名".into(),
-                };
+    fn acquire(&self, requested: u64, cancel: &AtomicBool) -> Option<MemoryPermit<'_>> {
+        let reservation = requested.max(1);
+        let mut in_use = self
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Always admit a single huge image when nothing else is in flight so it cannot deadlock.
+        while *in_use > 0 && in_use.saturating_add(reservation) > self.limit {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
             }
-            compress_file(source, batch)
+            let (guard, _) = self
+                .available
+                .wait_timeout(in_use, Duration::from_millis(25))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_use = guard;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        *in_use = in_use.saturating_add(reservation);
+        Some(MemoryPermit {
+            budget: self,
+            reservation,
         })
+    }
+}
+
+struct MemoryPermit<'a> {
+    budget: &'a MemoryBudget,
+    reservation: u64,
+}
+
+impl Drop for MemoryPermit<'_> {
+    fn drop(&mut self) {
+        let mut in_use = self
+            .budget
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *in_use = in_use.saturating_sub(self.reservation);
+        self.budget.available.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn compress_batch(batch: &Batch) -> Vec<FileResult> {
+    let cancel = AtomicBool::new(false);
+    let results = Mutex::new(
+        (0..batch.files.len())
+            .map(|_| None)
+            .collect::<Vec<Option<FileResult>>>(),
+    );
+    compress_batch_stream(batch, &cancel, |index, result| {
+        results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .into_iter()
+        .map(|item| item.expect("uncancelled batch produces a result for every file"))
         .collect()
 }
 
-fn in_place_conflicts(files: &[PathBuf]) -> HashSet<&PathBuf> {
-    let mut targets = HashMap::<_, Vec<_>>::new();
-    for source in files
-        .iter()
-        .filter(|path| skip_reason_by_name(path).is_none())
+pub(super) fn compress_batch_stream(
+    batch: &Batch,
+    cancel: &AtomicBool,
+    on_result: impl Fn(usize, FileResult) + Sync,
+) {
+    if !batch.in_place
+        && let Err(error) = fs::create_dir_all(&batch.output_dir)
     {
+        for index in 0..batch.files.len() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            on_result(
+                index,
+                FileResult::Failed {
+                    reason: format!("无法创建输出目录：{error}"),
+                },
+            );
+        }
+        return;
+    }
+
+    let conflicts = if batch.in_place {
+        in_place_conflicts(&batch.files, batch.min_size_bytes)
+    } else {
+        HashSet::new()
+    };
+    let budget = MemoryBudget::new(MAX_CONCURRENT_MEMORY_BYTES);
+    batch
+        .files
+        .par_iter()
+        .enumerate()
+        .for_each(|(index, source)| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = if conflicts.contains(source) {
+                FileResult::Skipped {
+                    reason: "原地输出与队列中的图片重名".into(),
+                }
+            } else {
+                let Some(result) = compress_file(source, batch, cancel, &budget) else {
+                    return;
+                };
+                result
+            };
+            on_result(index, result);
+        });
+}
+
+fn in_place_conflicts(files: &[PathBuf], min_size_bytes: u64) -> HashSet<&PathBuf> {
+    let mut targets = HashMap::<_, Vec<_>>::new();
+    for source in files.iter().filter(|path| {
+        skip_reason_by_name(path).is_none()
+            && fs::metadata(path).is_ok_and(|metadata| metadata.len() >= min_size_bytes)
+    }) {
         let target = in_place_target(source);
-        let parent = target.parent().expect("image has a file name");
+        let parent = parent_directory(&target);
         let directory = parent
             .canonicalize()
             .unwrap_or_else(|_| parent.to_path_buf());
-        // Common macOS volumes treat names that differ only by case as the same file.
-        let file_name = target
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
+        let file_name = normalize_file_name(target.file_name().unwrap_or_default());
         targets
             .entry((directory, file_name))
             .or_default()
@@ -179,6 +274,22 @@ fn in_place_conflicts(files: &[PathBuf]) -> HashSet<&PathBuf> {
         .filter(|sources| sources.len() > 1)
         .flatten()
         .collect()
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn normalize_file_name(name: &std::ffi::OsStr) -> String {
+    let text = name.to_string_lossy();
+    // Common macOS and Windows volumes treat names that differ only by case as the same file.
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
 }
 
 fn skip_reason_by_name(source: &Path) -> Option<&'static str> {
@@ -198,25 +309,33 @@ fn skip_reason_by_name(source: &Path) -> Option<&'static str> {
     }
 }
 
-fn compress_file(source: &Path, batch: &Batch) -> FileResult {
+fn compress_file(
+    source: &Path,
+    batch: &Batch,
+    cancel: &AtomicBool,
+    budget: &MemoryBudget,
+) -> Option<FileResult> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     if let Some(reason) = skip_reason_by_name(source) {
-        return FileResult::Skipped {
+        return Some(FileResult::Skipped {
             reason: reason.into(),
-        };
+        });
     }
 
     let original_bytes = match fs::metadata(source) {
         Ok(metadata) => metadata.len(),
         Err(error) => {
-            return FileResult::Failed {
+            return Some(FileResult::Failed {
                 reason: format!("无法读取文件：{error}"),
-            };
+            });
         }
     };
     if original_bytes < batch.min_size_bytes {
-        return FileResult::Skipped {
+        return Some(FileResult::Skipped {
             reason: "低于大小阈值".into(),
-        };
+        });
     }
 
     let in_place_output = batch.in_place.then(|| in_place_target(source));
@@ -224,34 +343,39 @@ fn compress_file(source: &Path, batch: &Batch) -> FileResult {
         .as_deref()
         .filter(|&target| target != source);
     if renamed_in_place.is_some_and(|target| target.symlink_metadata().is_ok()) {
-        return skip_existing_webp();
+        return Some(skip_existing_webp());
     }
 
     let reader = match ImageReader::open(source).and_then(ImageReader::with_guessed_format) {
         Ok(reader) => reader,
         Err(error) => {
-            return FileResult::Failed {
+            return Some(FileResult::Failed {
                 reason: format!("无法读取图片：{error}"),
-            };
+            });
         }
     };
     let format = reader.format();
     if format == Some(ImageFormat::Gif) {
-        return FileResult::Skipped {
+        return Some(FileResult::Skipped {
             reason: "GIF 图片".into(),
-        };
+        });
     }
 
-    let (image, profile) = match decode_image(reader, batch.in_place) {
-        Ok(Some(result)) => result,
-        Ok(None) => {
-            return FileResult::Skipped {
+    let ((image, profile), _permit) = match decode_image(reader, batch.in_place, cancel, budget) {
+        Ok(DecodeOutcome::Decoded(decoded, permit)) => (decoded, permit),
+        Ok(DecodeOutcome::Animated) => {
+            return Some(FileResult::Skipped {
                 reason: "原地覆盖已跳过动图".into(),
-            };
+            });
         }
-        Err(error) => return FileResult::Failed { reason: error },
+        Ok(DecodeOutcome::Cancelled) => return None,
+        Err(error) => return Some(FileResult::Failed { reason: error }),
     };
-    let original_size = (format == Some(ImageFormat::WebP)).then_some(original_bytes);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let original_size =
+        (batch.in_place || format == Some(ImageFormat::WebP)).then_some(original_bytes);
     let Encoding { data, mode } = match webp_encoding::compress(
         image,
         profile.as_deref(),
@@ -259,12 +383,15 @@ fn compress_file(source: &Path, batch: &Batch) -> FileResult {
         original_size,
     ) {
         Ok(result) => result,
-        Err(error) => return FileResult::Failed { reason: error },
+        Err(error) => return Some(FileResult::Failed { reason: error }),
     };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     if original_size.is_some_and(|size| data.len() as u64 >= size) {
-        return FileResult::Skipped {
+        return Some(FileResult::Skipped {
             reason: "压缩后体积未减小".into(),
-        };
+        });
     }
 
     let output = if batch.in_place {
@@ -277,21 +404,21 @@ fn compress_file(source: &Path, batch: &Batch) -> FileResult {
         Err(error)
             if renamed_in_place.is_some() && error.kind() == io::ErrorKind::AlreadyExists =>
         {
-            return skip_existing_webp();
+            return Some(skip_existing_webp());
         }
         Err(error) => {
-            return FileResult::Failed {
+            return Some(FileResult::Failed {
                 reason: format!("写入 WebP 失败：{error}"),
-            };
+            });
         }
     };
 
-    FileResult::Processed {
+    Some(FileResult::Processed {
         output,
         mode,
         original_bytes,
         output_bytes: data.len() as u64,
-    }
+    })
 }
 
 fn skip_existing_webp() -> FileResult {
@@ -302,39 +429,58 @@ fn skip_existing_webp() -> FileResult {
 
 type DecodedImage = (DynamicImage, Option<Vec<u8>>);
 
-fn decode_image(
+enum DecodeOutcome<'a> {
+    Decoded(DecodedImage, MemoryPermit<'a>),
+    Animated,
+    Cancelled,
+}
+
+fn decode_image<'a>(
     reader: ImageReader<BufReader<File>>,
     in_place: bool,
-) -> Result<Option<DecodedImage>, String> {
+    cancel: &AtomicBool,
+    budget: &'a MemoryBudget,
+) -> Result<DecodeOutcome<'a>, String> {
     let decoder_error = |error| format!("无法创建图片解码器：{error}");
     if in_place {
         match reader.format() {
             Some(ImageFormat::WebP) => {
                 let mut decoder = WebPDecoder::new(reader.into_inner()).map_err(decoder_error)?;
                 if decoder.has_animation() {
-                    return Ok(None);
+                    return Ok(DecodeOutcome::Animated);
                 }
                 decoder
                     .set_limits(Limits::default())
                     .map_err(decoder_error)?;
-                return decode_pixels(decoder).map(Some);
+                return decode_pixels(decoder, cancel, budget);
             }
             Some(ImageFormat::Png) => {
                 let decoder = PngDecoder::with_limits(reader.into_inner(), Limits::default())
                     .map_err(decoder_error)?;
                 if decoder.is_apng().map_err(decoder_error)? {
-                    return Ok(None);
+                    return Ok(DecodeOutcome::Animated);
                 }
-                return decode_pixels(decoder).map(Some);
+                return decode_pixels(decoder, cancel, budget);
             }
             _ => {}
         }
     }
     let decoder = reader.into_decoder().map_err(decoder_error)?;
-    decode_pixels(decoder).map(Some)
+    decode_pixels(decoder, cancel, budget)
 }
 
-fn decode_pixels(mut decoder: impl ImageDecoder) -> Result<DecodedImage, String> {
+fn decode_pixels<'a>(
+    mut decoder: impl ImageDecoder,
+    cancel: &AtomicBool,
+    budget: &'a MemoryBudget,
+) -> Result<DecodeOutcome<'a>, String> {
+    let (width, height) = decoder.dimensions();
+    let estimated_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(ESTIMATED_PEAK_BYTES_PER_PIXEL);
+    let Some(permit) = budget.acquire(estimated_bytes, cancel) else {
+        return Ok(DecodeOutcome::Cancelled);
+    };
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let profile = decoder
         .icc_profile()
@@ -345,12 +491,12 @@ fn decode_pixels(mut decoder: impl ImageDecoder) -> Result<DecodedImage, String>
         DynamicImage::from_decoder(decoder).map_err(|error| format!("无法解码图片：{error}"))?;
     image.apply_orientation(orientation);
 
-    Ok((image, profile))
+    Ok(DecodeOutcome::Decoded((image, profile), permit))
 }
 
 fn write_to_directory(directory: &Path, source: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let stem = source.file_stem().unwrap_or_default();
-    let mut temporary = write_temp_file(directory, data)?;
+    let mut temporary = write_temp_file(directory, data, false)?;
     for index in 1.. {
         let mut name = stem.to_os_string();
         if index > 1 {
@@ -382,8 +528,9 @@ fn in_place_target(source: &Path) -> PathBuf {
 
 fn write_in_place(source: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let target = in_place_target(source);
-    let directory = target.parent().expect("image has a file name");
-    let temporary = write_temp_file(directory, data)?;
+    let directory = parent_directory(&target);
+    let temporary = write_temp_file(directory, data, true)?;
+    #[cfg(unix)]
     temporary
         .as_file()
         .set_permissions(source.metadata()?.permissions())?;
@@ -393,12 +540,15 @@ fn write_in_place(source: &Path, data: &[u8]) -> io::Result<PathBuf> {
         temporary
             .persist_noclobber(&target)
             .map_err(|error| error.error)?;
-        fs::remove_file(source)?;
+        if let Err(error) = fs::remove_file(source) {
+            let _ = fs::remove_file(&target);
+            return Err(error);
+        }
     }
     Ok(target)
 }
 
-fn write_temp_file(directory: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
+fn write_temp_file(directory: &Path, data: &[u8], sync: bool) -> io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -407,7 +557,9 @@ fn write_temp_file(directory: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
     }
     let mut file = builder.tempfile_in(directory)?;
     file.write_all(data)?;
-    file.as_file().sync_all()?;
+    if sync {
+        file.as_file().sync_all()?;
+    }
     Ok(file)
 }
 
@@ -607,5 +759,143 @@ mod tests {
             matches!(&result[0], FileResult::Skipped { reason } if reason == "原地覆盖已跳过动图")
         );
         assert_eq!(fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn in_place_conflicts_ignore_files_below_threshold() {
+        let directory = tempfile::tempdir().unwrap();
+        let kept = directory.path().join("photo.png");
+        let small_duplicate = directory.path().join("photo.jpg");
+        DynamicImage::new_rgb8(32, 32).save(&kept).unwrap();
+        DynamicImage::new_rgb8(8, 8).save(&small_duplicate).unwrap();
+
+        let min_size_bytes = 20 * 1024;
+        File::options()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_len(min_size_bytes)
+            .unwrap();
+        assert!(fs::metadata(&small_duplicate).unwrap().len() < min_size_bytes);
+
+        let results = compress_batch(&Batch {
+            files: vec![kept.clone(), small_duplicate.clone()],
+            output_dir: directory.path().into(),
+            in_place: true,
+            min_size_bytes,
+            perceptual_quality: Quality::Balanced,
+        });
+
+        assert!(matches!(
+            &results[0],
+            FileResult::Processed { output, .. } if output == &directory.path().join("photo.webp")
+        ));
+        assert!(matches!(
+            &results[1],
+            FileResult::Skipped { reason } if reason == "低于大小阈值"
+        ));
+        assert!(!kept.exists());
+        assert!(small_duplicate.is_file());
+    }
+
+    #[test]
+    fn in_place_skips_non_webp_when_output_is_not_smaller() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("tiny.jpg");
+        // High-frequency noise compressed aggressively as JPEG can grow when re-encoded.
+        let noise = image::RgbImage::from_fn(96, 96, |x, y| {
+            let v =
+                ((x.wrapping_mul(37) ^ y.wrapping_mul(91)).wrapping_mul(2654435761) >> 24) as u8;
+            image::Rgb([v, v.wrapping_mul(3), v.wrapping_mul(7)])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 5)
+            .encode_image(&DynamicImage::ImageRgb8(noise))
+            .unwrap();
+        fs::write(&source, &jpeg).unwrap();
+
+        let results = compress_batch(&Batch {
+            files: vec![source.clone()],
+            output_dir: directory.path().into(),
+            in_place: true,
+            min_size_bytes: 0,
+            perceptual_quality: Quality::Balanced,
+        });
+
+        assert!(matches!(
+            &results[0],
+            FileResult::Skipped { reason } if reason == "压缩后体积未减小"
+        ));
+        assert_eq!(fs::read(&source).unwrap(), jpeg);
+        assert!(!directory.path().join("tiny.webp").exists());
+    }
+
+    #[test]
+    fn scan_paths_skips_unsupported_extensions_in_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let supported = directory.path().join("ok.png");
+        let unsupported_heic = directory.path().join("photo.heic");
+        let unsupported_psd = directory.path().join("design.psd");
+        fs::write(&supported, b"png").unwrap();
+        fs::write(&unsupported_heic, b"heic").unwrap();
+        fs::write(&unsupported_psd, b"psd").unwrap();
+
+        let (entries, inaccessible) = scan_paths(vec![directory.path().to_path_buf()]);
+        assert_eq!(inaccessible, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, supported);
+
+        // Explicitly selected files are still included so the user gets explicit feedback.
+        let (explicit, _) = scan_paths(vec![unsupported_heic.clone()]);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].path, unsupported_heic);
+    }
+
+    #[test]
+    fn compress_batch_stream_respects_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("sample.png");
+        DynamicImage::new_rgb8(24, 24).save(&source).unwrap();
+        let output_dir = directory.path().join("out");
+
+        let cancel = AtomicBool::new(true);
+        let received = Mutex::new(Vec::new());
+        compress_batch_stream(
+            &Batch {
+                files: vec![source],
+                output_dir: output_dir.clone(),
+                in_place: false,
+                min_size_bytes: 0,
+                perceptual_quality: Quality::Balanced,
+            },
+            &cancel,
+            |index, result| {
+                received.lock().unwrap().push((index, result));
+            },
+        );
+
+        assert!(received.lock().unwrap().is_empty());
+        assert!(!output_dir.join("sample.webp").exists());
+    }
+
+    #[test]
+    fn memory_budget_allows_oversized_single_request_without_deadlock() {
+        let cancel = AtomicBool::new(false);
+        let budget = MemoryBudget::new(1024);
+        let permit = budget.acquire(4096, &cancel).unwrap();
+        assert_eq!(*budget.in_use.lock().unwrap(), 4096);
+        drop(permit);
+        assert_eq!(*budget.in_use.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn memory_budget_wakes_and_exits_when_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let budget = MemoryBudget::new(1024);
+        let held = budget.acquire(1024, &cancel).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(budget.acquire(512, &cancel).is_none());
+        drop(held);
+        assert_eq!(*budget.in_use.lock().unwrap(), 0);
     }
 }

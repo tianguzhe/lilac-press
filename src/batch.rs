@@ -374,21 +374,22 @@ fn compress_file(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let original_size =
-        (batch.in_place || format == Some(ImageFormat::WebP)).then_some(original_bytes);
-    let Encoding { data, mode } = match webp_encoding::compress(
-        image,
-        profile.as_deref(),
-        batch.perceptual_quality,
-        original_size,
-    ) {
+    let must_shrink = batch.in_place || format == Some(ImageFormat::WebP);
+    let options = webp_encoding::CompressOptions {
+        preset: batch.perceptual_quality,
+        source_bytes: Some(original_bytes),
+        must_shrink,
+        source_is_lossy: format == Some(ImageFormat::Jpeg),
+    };
+    let Encoding { data, mode } = match webp_encoding::compress(image, profile.as_deref(), options)
+    {
         Ok(result) => result,
         Err(error) => return Some(FileResult::Failed { reason: error }),
     };
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    if original_size.is_some_and(|size| data.len() as u64 >= size) {
+    if must_shrink && data.len() as u64 >= original_bytes {
         return Some(FileResult::Skipped {
             reason: "压缩后体积未减小".into(),
         });

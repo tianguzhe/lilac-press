@@ -4,7 +4,7 @@
 
 ## 运行
 
-准备 Rust 工具链、Xcode Command Line Tools，以及可用的 macOS 图形构建环境。
+准备 Rust 工具链和当前系统的原生构建环境。macOS 使用 Xcode Command Line Tools，Windows 使用 MSVC 和 Windows SDK，Linux 构建依赖见工作流。
 
 ```bash
 git clone git@github.com:tianguzhe/lilac-press.git
@@ -12,7 +12,27 @@ cd lilac-press
 cargo run --locked
 ```
 
-GPUI 默认会编译 Metal shader。当前工程启用了 `runtime_shaders`，构建环境不需要预生成 Metal 二进制。
+macOS 通过 GPUI 的 `runtime_shaders` 在启动时编译 Metal 着色器。
+
+## 自动测试与打包
+
+向 `main` 推送、提交 Pull Request 或手动运行工作流时，GitHub Actions 会在各平台运行发布模式测试和构建。完成后可在本次运行的 Artifacts 区域下载压缩包及 SHA-256 校验文件。
+
+| 平台 | 架构 | 产物 |
+| --- | --- | --- |
+| macOS 14 或更新版本 | Apple Silicon、Intel | 包含 ad hoc 签名 `LilacPress.app` 的 ZIP |
+| Windows | x86_64 | 包含 `lilac-press.exe` 的便携 ZIP |
+| Linux | x86_64 | 基于 Ubuntu 24.04 构建的 `tar.gz` |
+
+本地打包使用 Python 3.11 或更新版本。在 macOS 上构建发布包前先设定 `MACOSX_DEPLOYMENT_TARGET=14.0`。
+
+```bash
+cargo test --locked --release
+cargo build --locked --release
+python3 scripts/package.py
+```
+
+Windows PowerShell 使用 `python scripts/package.py`。Windows 发布构建需要 Windows SDK 的 `fxc.exe`，可通过 `GPUI_FXC_PATH` 指定。压缩包和校验文件写入 `dist/`。
 
 ## 功能
 

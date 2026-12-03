@@ -1,0 +1,39 @@
+# LilacPress
+
+这是一个纯 Rust 的 macOS GPUI 桌面工具。GPUI 负责界面和任务调度，`image` 负责图片解码和 EXIF 方向校正。`webp-lossy` 负责编码有损颜色，`image-webp` 负责编码无损 WebP 和校验输出。
+
+## 运行
+
+准备 Rust 工具链、Xcode Command Line Tools，以及可用的 macOS 图形构建环境。
+
+```bash
+git clone git@github.com:tianguzhe/lilac-press.git
+cd lilac-press
+cargo run --locked
+```
+
+GPUI 默认会编译 Metal shader。当前工程启用了 `runtime_shaders`，构建环境不需要预生成 Metal 二进制。
+
+## 功能
+
+- 拖入图片或文件夹，也可以用文件选择器添加
+- 递归扫描文件夹中的常见图片格式
+- 默认跳过小于 20 KB 的图片，阈值可调整
+- 自动跳过 GIF 和 Android `.9.png`
+- PNG、JPEG、WebP、BMP、TIFF 等常见格式解码为 WebP
+- 保留原分辨率，应用 EXIF 方向校正
+- 感知压缩。暗部渐变使用近无损或无损 WebP。透明图可以单独压缩 RGB，逐像素保留 Alpha。较大的 Alpha 数据块会尝试另一种无损编码并选用更小的结果。编码后在原像素尺度抽样检查颜色偏差、暗部过渡和边缘
+- 无损路径中，颜色较少的图片会尝试调色板编码。输出更小且通过逐像素校验时才采用
+- 重压已有 WebP 时，同时检查画质和体积，必要时调整编码质量再试一次。输出更小才会写入
+- 多张图片并行处理
+- 支持指定输出目录
+- 支持原地覆盖。原文件为 WebP 时直接更新，否则在源目录写入同名 WebP 后再移除原文件。遇到同名文件冲突、APNG 或动态 WebP 时会跳过
+- 输出文件使用临时文件和原子替换
+
+## 感知质量
+
+可选均衡或更小，默认为均衡。均衡从 WebP 质量 75 开始，更小从 60 开始。画质检查未通过时会分级提高编码质量。平滑渐变仍可走近无损编码，每个 RGB 通道最多改变 1 个 8 位色阶。结果列表会显示编码模式和输出体积。
+
+## 构建说明
+
+WebP 编解码由 Cargo 构建的 Rust 库提供。动画图片在当前版本按首帧处理，AVIF、HEIC、SVG 和部分相机 RAW 格式需要额外解码器或先转换为栅格图片。

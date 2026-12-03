@@ -76,7 +76,27 @@ jobs:
         run: cargo +stable fmt --all -- --check
 
       - name: Test
-        run: cargo +stable test --locked --release
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          log="$RUNNER_TEMP/lilacpress-test.log"
+          if cargo +stable test --locked --release 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          if grep -q 'test result: FAILED' "$log"; then
+            echo '::error::A Rust unit test failed'
+          elif grep -q 'error: linking with' "$log"; then
+            echo '::error::The native linker failed'
+          elif grep -q 'failed to run custom build command' "$log"; then
+            echo '::error::A dependency build script failed'
+          elif grep -qE '^error\[E[0-9]{4}\]' "$log"; then
+            grep -oE '^error\[E[0-9]{4}\]' "$log" | sort -u |
+              while IFS= read -r code; do
+                printf '::error::Rust compiler reported %s\n' "$code"
+              done
+          fi
+          exit 1
 
       - name: Build
         run: cargo +stable build --locked --release

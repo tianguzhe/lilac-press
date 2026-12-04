@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod batch;
 mod path_import;
 mod ui;
-mod webp_encoding;
 
 use gpui::{
     AppContext, Application, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+};
+use lilac_press::{
+    DEFAULT_MIN_SIZE_KB,
+    batch::{Batch, Entry, FileResult, compress_batch_stream, scan_paths},
+    webp_encoding::{Mode, Quality},
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -21,11 +24,7 @@ use std::{
     time::Duration,
 };
 
-use batch::{Batch, Entry, FileResult, compress_batch_stream, scan_paths};
 use ui::BatchStats;
-use webp_encoding::{Mode, Quality};
-
-const DEFAULT_MIN_SIZE_KB: u64 = 20;
 
 #[derive(Clone, Copy)]
 enum Picker {

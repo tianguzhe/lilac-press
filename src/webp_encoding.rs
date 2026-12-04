@@ -8,17 +8,17 @@ use webp_rust::encoder::{LosslessEncodingConfig, encode_lossless_rgba_to_webp_wi
 #[path = "webp_alpha.rs"]
 mod alpha;
 
-const MIN_LOSSLESS_RETRY_BYTES: usize = 1024;
+const MIN_OPTIMIZED_LOSSLESS_PIXELS: u64 = 256;
 const LARGE_LOSSLESS_PIXELS: u64 = 4_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Quality {
+pub enum Quality {
     Balanced,
     Smaller,
 }
 
 impl Quality {
-    pub(super) const OPTIONS: [(Self, &'static str, &'static str); 2] = [
+    pub const OPTIONS: [(Self, &'static str, &'static str); 2] = [
         (Self::Balanced, "均衡", "保留更多细节"),
         (Self::Smaller, "更小", "优先缩小体积"),
     ];
@@ -32,6 +32,7 @@ impl Quality {
 
     fn method(self) -> u8 {
         match self {
+            // Balanced favors throughput; Smaller keeps method 3 for substantially smaller q=60 photos.
             Self::Balanced => 2,
             Self::Smaller => 3,
         }
@@ -41,34 +42,35 @@ impl Quality {
         if u64::from(width).saturating_mul(u64::from(height)) > LARGE_LOSSLESS_PIXELS {
             return 1;
         }
+        // z_level=2 enables predictor, color cache, and meta-Huffman; higher levels double runtime
+        // for <3% marginal gain.
         match self {
-            Self::Balanced => 2,
-            Self::Smaller => 4,
+            Self::Balanced | Self::Smaller => 2,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub enum Mode {
     Lossless,
     NearLossless,
     Lossy(u8),
 }
 
-pub(super) struct Encoding {
-    pub(super) data: Vec<u8>,
-    pub(super) mode: Mode,
+pub struct Encoding {
+    pub data: Vec<u8>,
+    pub mode: Mode,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CompressOptions {
-    pub(super) preset: Quality,
-    pub(super) source_bytes: Option<u64>,
-    pub(super) must_shrink: bool,
-    pub(super) source_is_lossy: bool,
+pub struct CompressOptions {
+    pub preset: Quality,
+    pub source_bytes: Option<u64>,
+    pub must_shrink: bool,
+    pub source_is_lossy: bool,
 }
 
-pub(super) fn compress(
+pub fn compress(
     image: DynamicImage,
     profile: Option<&[u8]>,
     options: CompressOptions,
@@ -86,16 +88,21 @@ pub(super) fn compress(
             let solid_color = visible_colors
                 .next()
                 .is_none_or(|first| visible_colors.all(|color| color == first));
-            if !solid_color
-                && rgba.width().max(rgba.height()) <= 16_383
-                && let Some(candidate) = try_lossy(
+            if !solid_color && rgba.width().max(rgba.height()) <= 16_383 {
+                match try_lossy(
                     &clean_transparent_rgb(&rgba),
                     ColorType::Rgba8,
                     profile,
                     options,
-                )?
-            {
-                return Ok(candidate);
+                )? {
+                    LossyOutcome::Selected(candidate) => return Ok(candidate),
+                    LossyOutcome::TooLarge(smallest) if options.must_shrink => {
+                        // Already exceeds source size even at lowered lossy quality; skip costly
+                        // lossless fallback for complex RGBA photos.
+                        return Ok(smallest);
+                    }
+                    LossyOutcome::QualityFailed | LossyOutcome::TooLarge(_) => {}
+                }
             }
             return encode(
                 rgba.as_raw(),
@@ -122,7 +129,8 @@ pub(super) fn compress(
         );
     }
 
-    match smooth_image_mode(&rgb) {
+    let smooth = smooth_image_mode(&rgb);
+    match smooth {
         Some(SmoothDecision::Protected(mode)) => {
             if mode == Mode::NearLossless {
                 quantize_near_lossless(&mut rgb);
@@ -156,13 +164,18 @@ pub(super) fn compress(
                 mode,
                 preset,
             )?;
+            let pixel_count = u64::from(rgb.width()).saturating_mul(u64::from(rgb.height()));
             let grew_over_source = options
                 .source_bytes
                 .is_some_and(|size| lossless.data.len() as u64 >= size);
-            if !grew_over_source {
+            // Accept lossless directly when it already shrank below source and is compact (<=1 bpp),
+            // which is typical of crisp UI/table screenshots and flat graphics.
+            let compact_lossless = (lossless.data.len() as u64).saturating_mul(8) <= pixel_count;
+            if !grew_over_source && compact_lossless {
                 return Ok(lossless);
             }
-            if let Some(candidate) = try_lossy(&rgb, ColorType::Rgb8, profile, options)?
+            if let LossyOutcome::Selected(candidate) =
+                try_lossy(&rgb, ColorType::Rgb8, profile, options)?
                 && candidate.data.len() < lossless.data.len()
             {
                 return Ok(candidate);
@@ -172,8 +185,15 @@ pub(super) fn compress(
         Some(SmoothDecision::PreferLossless(_)) | None => {}
     }
 
-    if let Some(candidate) = try_lossy(&rgb, ColorType::Rgb8, profile, options)? {
-        return Ok(candidate);
+    match try_lossy(&rgb, ColorType::Rgb8, profile, options)? {
+        LossyOutcome::Selected(candidate) => return Ok(candidate),
+        LossyOutcome::TooLarge(smallest) if options.must_shrink && smooth.is_none() => {
+            // For non-smooth photos where even the lowered-quality lossy attempt cannot fit
+            // under source_bytes, lossless WebP will be far larger; return immediately so the
+            // caller skips without wasting seconds encoding a huge lossless image.
+            return Ok(smallest);
+        }
+        LossyOutcome::QualityFailed | LossyOutcome::TooLarge(_) => {}
     }
     encode(
         rgb.as_raw(),
@@ -249,12 +269,18 @@ fn clean_transparent_rgb(rgba: &image::RgbaImage) -> Cow<'_, image::RgbaImage> {
     )
 }
 
+enum LossyOutcome {
+    Selected(Encoding),
+    QualityFailed,
+    TooLarge(Encoding),
+}
+
 fn try_lossy<P: Pixel<Subpixel = u8>>(
     source: &ImageBuffer<P, Vec<u8>>,
     color: ColorType,
     profile: Option<&[u8]>,
     options: CompressOptions,
-) -> Result<Option<Encoding>, String> {
+) -> Result<LossyOutcome, String> {
     let (quality_steps, mean_limit, local_limit) = options.preset.limits();
     let size_retry = [quality_steps[0] - 6];
     let mut qualities = quality_steps.as_slice();
@@ -268,6 +294,8 @@ fn try_lossy<P: Pixel<Subpixel = u8>>(
     let mut passing_oversized: Option<Encoding> = None;
     let mut fallback_lossy: Option<Encoding> = None;
     let mut smallest_lossy: Option<Encoding> = None;
+    let mut decode_scratch = Vec::new();
+    let mut rejected_for_size = false;
     let record_lossy = |candidate: Encoding,
                         fallback_lossy: &mut Option<Encoding>,
                         smallest_lossy: &mut Option<Encoding>| {
@@ -295,18 +323,24 @@ fn try_lossy<P: Pixel<Subpixel = u8>>(
                 alpha_optimizer.optimize(&candidate.data, source.as_raw(), source.dimensions())
             && fits(&data)
         {
-            match check_quality(source, &data, mean_limit, local_limit) {
+            match check_quality_with_scratch(
+                source,
+                &data,
+                mean_limit,
+                local_limit,
+                &mut decode_scratch,
+            ) {
                 Ok(QualityCheck::Pass) => {
                     candidate.data = data;
                     if smaller_than_source(&candidate.data) {
-                        return Ok(Some(candidate));
+                        return Ok(LossyOutcome::Selected(candidate));
                     }
                     if quality == quality_steps[0] {
                         passing_oversized = Some(candidate);
                         qualities = &size_retry;
                         continue;
                     }
-                    return Ok(Some(candidate));
+                    return Ok(LossyOutcome::Selected(candidate));
                 }
                 // Rewriting ALPH leaves the color data unchanged.
                 Ok(QualityCheck::ColorMismatch) => {
@@ -326,23 +360,35 @@ fn try_lossy<P: Pixel<Subpixel = u8>>(
             }
         }
         if fits(&candidate.data) {
-            if check_quality(source, &candidate.data, mean_limit, local_limit)?
-                == QualityCheck::Pass
+            if check_quality_with_scratch(
+                source,
+                &candidate.data,
+                mean_limit,
+                local_limit,
+                &mut decode_scratch,
+            )? == QualityCheck::Pass
             {
                 if smaller_than_source(&candidate.data) {
-                    return Ok(Some(candidate));
+                    return Ok(LossyOutcome::Selected(candidate));
                 }
                 if quality == quality_steps[0] {
                     passing_oversized = Some(candidate);
                     qualities = &size_retry;
                     continue;
                 }
-                return Ok(Some(candidate));
+                return Ok(LossyOutcome::Selected(candidate));
             }
             if options.source_is_lossy && !options.must_shrink {
                 record_lossy(candidate, &mut fallback_lossy, &mut smallest_lossy);
             }
             continue;
+        }
+        rejected_for_size = true;
+        if smallest_lossy
+            .as_ref()
+            .is_none_or(|best| candidate.data.len() < best.data.len())
+        {
+            smallest_lossy = Some(candidate);
         }
         if quality == quality_steps[0] {
             // An already-small image gets one smaller attempt, using the same quality checks.
@@ -352,12 +398,18 @@ fn try_lossy<P: Pixel<Subpixel = u8>>(
         break;
     }
     if let Some(candidate) = passing_oversized {
-        return Ok(Some(candidate));
+        return Ok(LossyOutcome::Selected(candidate));
     }
-    if options.source_is_lossy && !options.must_shrink {
-        return Ok(fallback_lossy.or(smallest_lossy));
+    if options.source_is_lossy
+        && !options.must_shrink
+        && let Some(candidate) = fallback_lossy.or_else(|| smallest_lossy.take())
+    {
+        return Ok(LossyOutcome::Selected(candidate));
     }
-    Ok(None)
+    if rejected_for_size && let Some(smallest) = smallest_lossy {
+        return Ok(LossyOutcome::TooLarge(smallest));
+    }
+    Ok(LossyOutcome::QualityFailed)
 }
 
 fn encode(
@@ -383,6 +435,20 @@ fn encode(
         return Ok(Encoding { data, mode });
     }
 
+    let pixel_count = u64::from(width).saturating_mul(u64::from(height));
+    if pixel_count >= MIN_OPTIMIZED_LOSSLESS_PIXELS
+        && let Some(data) = encode_optimized_lossless(
+            pixels,
+            width,
+            height,
+            color,
+            profile,
+            preset.lossless_z_level(width, height),
+        )
+    {
+        return Ok(Encoding { data, mode });
+    }
+
     let mut data = Vec::new();
     let mut encoder = WebPEncoder::new(&mut data);
     if let Some(profile) = profile {
@@ -391,19 +457,6 @@ fn encode(
     encoder
         .encode(pixels, width, height, color)
         .map_err(|error| format!("WebP 编码失败：{error}"))?;
-    if data.len() >= MIN_LOSSLESS_RETRY_BYTES
-        && let Some(alternative) = encode_optimized_lossless(
-            pixels,
-            width,
-            height,
-            color,
-            profile,
-            preset.lossless_z_level(width, height),
-            data.len(),
-        )
-    {
-        data = alternative;
-    }
     Ok(Encoding { data, mode })
 }
 
@@ -414,7 +467,6 @@ fn encode_optimized_lossless(
     color: ColorType,
     profile: Option<&[u8]>,
     z_level: u8,
-    byte_limit: usize,
 ) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return None;
@@ -440,9 +492,6 @@ fn encode_optimized_lossless(
     .ok()?;
     if let Some(profile) = profile {
         data = wrap_vp8l_with_icc(&data, width, height, profile)?;
-    }
-    if data.len() >= byte_limit {
-        return None;
     }
     let mut decoder = WebPDecoder::new(Cursor::new(&data)).ok()?;
     if decoder.dimensions() != (width, height) {
@@ -584,11 +633,15 @@ enum SmoothDecision {
 fn smooth_image_mode(image: &RgbImage) -> Option<SmoothDecision> {
     let mut samples = 0;
     let mut smooth = 0;
+    let mut exact_flat = 0;
     let mut smooth_in_shadows = 0;
     let mut gradual_changes = 0;
     for (x, y) in sample_coordinates(image.dimensions()) {
         samples += 1;
         let step = neighborhood_step(image, x, y);
+        if step == 0 {
+            exact_flat += 1;
+        }
         if step <= 3 {
             smooth += 1;
             smooth_in_shadows += usize::from(is_dark(&image.get_pixel(x, y).0));
@@ -607,7 +660,8 @@ fn smooth_image_mode(image: &RgbImage) -> Option<SmoothDecision> {
     if smooth * 4 >= samples * 3 && smooth_in_shadows * 2 >= samples {
         return Some(SmoothDecision::Protected(mode));
     }
-    if smooth * 100 >= samples * 95 {
+    // Screen/UI screenshots and flat artwork have large exact-flat areas (step == 0).
+    if smooth * 100 >= samples * 95 || exact_flat * 100 >= samples * 65 {
         return Some(SmoothDecision::PreferLossless(mode));
     }
     None
@@ -620,11 +674,23 @@ enum QualityCheck {
     GeometryOrAlphaMismatch,
 }
 
+#[cfg(test)]
 fn check_quality<P: Pixel<Subpixel = u8>>(
     source: &ImageBuffer<P, Vec<u8>>,
     data: &[u8],
     mean_limit: f32,
     local_limit: u8,
+) -> Result<QualityCheck, String> {
+    let mut scratch = Vec::new();
+    check_quality_with_scratch(source, data, mean_limit, local_limit, &mut scratch)
+}
+
+fn check_quality_with_scratch<P: Pixel<Subpixel = u8>>(
+    source: &ImageBuffer<P, Vec<u8>>,
+    data: &[u8],
+    mean_limit: f32,
+    local_limit: u8,
+    decoded: &mut Vec<u8>,
 ) -> Result<QualityCheck, String> {
     let check_error = |error| format!("无法检查 WebP 画质：{error}");
     let mut decoder = WebPDecoder::new(Cursor::new(data)).map_err(check_error)?;
@@ -632,19 +698,21 @@ fn check_quality<P: Pixel<Subpixel = u8>>(
     if source.dimensions() != decoder.dimensions() || has_alpha != decoder.has_alpha() {
         return Ok(QualityCheck::GeometryOrAlphaMismatch);
     }
-    let mut decoded = vec![0; source.as_raw().len()];
-    decoder.read_image(&mut decoded).map_err(check_error)?;
-    let candidate = ImageBuffer::<P, _>::from_raw(source.width(), source.height(), decoded)
-        .expect("decoded buffer has the source dimensions and channel count");
+    decoded.resize(source.as_raw().len(), 0);
+    decoder.read_image(decoded).map_err(check_error)?;
     if has_alpha
-        && source.as_raw().iter().skip(3).step_by(4).ne(candidate
+        && source
             .as_raw()
+            .as_chunks::<4>()
+            .0
             .iter()
-            .skip(3)
-            .step_by(4))
+            .zip(decoded.as_chunks::<4>().0.iter())
+            .any(|(a, b)| a[3] != b[3])
     {
         return Ok(QualityCheck::GeometryOrAlphaMismatch);
     }
+    let candidate = ImageBuffer::<P, &[u8]>::from_raw(source.width(), source.height(), decoded)
+        .expect("decoded buffer has the source dimensions and channel count");
 
     if source.width() == 0 || source.height() == 0 {
         return Ok(QualityCheck::GeometryOrAlphaMismatch);
@@ -995,5 +1063,61 @@ mod tests {
                 .into_rgb8(),
             source
         );
+    }
+
+    #[test]
+    fn flat_ui_png_prefers_compact_lossless_over_lossy() {
+        let source = RgbImage::from_fn(480, 480, |x, y| {
+            if (y % 48) < 2 {
+                Rgb([232, 235, 240])
+            } else if (x / 12 + y / 48) % 5 == 0 && (14..=26).contains(&(y % 48)) {
+                let shade = ((x * 13 + y * 7) % 180) as u8;
+                Rgb([shade, shade.saturating_add(12), shade.saturating_add(24)])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        });
+        assert!(matches!(
+            smooth_image_mode(&source),
+            Some(SmoothDecision::PreferLossless(Mode::Lossless))
+        ));
+        let output = compress(
+            DynamicImage::ImageRgb8(source.clone()),
+            None,
+            CompressOptions {
+                preset: Quality::Balanced,
+                source_bytes: Some(80_000),
+                must_shrink: false,
+                source_is_lossy: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(output.mode, Mode::Lossless);
+        assert_eq!(
+            image::load_from_memory(&output.data).unwrap().into_rgb8(),
+            source
+        );
+    }
+
+    #[test]
+    fn must_shrink_complex_image_skips_lossless_fallback_when_lossy_too_large() {
+        let noisy = RgbImage::from_fn(256, 256, |x, y| {
+            let v =
+                ((x.wrapping_mul(73) ^ y.wrapping_mul(197)).wrapping_mul(2654435761) >> 24) as u8;
+            Rgb([v, v.wrapping_mul(5), v.wrapping_mul(11)])
+        });
+        let output = compress(
+            DynamicImage::ImageRgb8(noisy),
+            None,
+            CompressOptions {
+                preset: Quality::Balanced,
+                source_bytes: Some(500),
+                must_shrink: true,
+                source_is_lossy: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(output.mode, Mode::Lossy(_)));
+        assert!(output.data.len() >= 500);
     }
 }

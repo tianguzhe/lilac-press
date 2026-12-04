@@ -17,17 +17,17 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-use super::webp_encoding::{self, Encoding, Mode, Quality};
+use crate::webp_encoding::{self, Encoding, Mode, Quality};
 
-pub(super) struct Batch {
-    pub(super) files: Vec<PathBuf>,
-    pub(super) output_dir: PathBuf,
-    pub(super) in_place: bool,
-    pub(super) min_size_bytes: u64,
-    pub(super) perceptual_quality: Quality,
+pub struct Batch {
+    pub files: Vec<PathBuf>,
+    pub output_dir: PathBuf,
+    pub in_place: bool,
+    pub min_size_bytes: u64,
+    pub perceptual_quality: Quality,
 }
 
-pub(super) enum FileResult {
+pub enum FileResult {
     Processed {
         output: PathBuf,
         mode: Mode,
@@ -42,13 +42,13 @@ pub(super) enum FileResult {
     },
 }
 
-pub(super) struct Entry {
-    pub(super) path: PathBuf,
-    pub(super) bytes: u64,
-    pub(super) result: Option<FileResult>,
+pub struct Entry {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub result: Option<FileResult>,
 }
 
-pub(super) fn scan_paths(paths: Vec<PathBuf>) -> (Vec<Entry>, usize) {
+pub fn scan_paths(paths: Vec<PathBuf>) -> (Vec<Entry>, usize) {
     let mut pending: Vec<_> = paths.into_iter().map(|path| (path, true)).collect();
     let mut entries = Vec::new();
     let mut inaccessible = 0;
@@ -181,8 +181,7 @@ impl Drop for MemoryPermit<'_> {
     }
 }
 
-#[cfg(test)]
-pub(super) fn compress_batch(batch: &Batch) -> Vec<FileResult> {
+pub fn compress_batch(batch: &Batch) -> Vec<FileResult> {
     let cancel = AtomicBool::new(false);
     let results = Mutex::new(
         (0..batch.files.len())
@@ -202,7 +201,7 @@ pub(super) fn compress_batch(batch: &Batch) -> Vec<FileResult> {
         .collect()
 }
 
-pub(super) fn compress_batch_stream(
+pub fn compress_batch_stream(
     batch: &Batch,
     cancel: &AtomicBool,
     on_result: impl Fn(usize, FileResult) + Sync,

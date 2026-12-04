@@ -21,6 +21,7 @@ image = { version = "0.25.10", default-features = false, features = [
 image-webp = "0.2.5"
 rayon = "1.11"
 tempfile = "3"
+url = "2"
 webp-lossy = { version = "0.2.0", features = ["simd", "vp8l"] }
 webp-rust = "0.5.0"
 

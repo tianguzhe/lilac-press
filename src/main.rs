@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod batch;
+mod path_import;
 mod ui;
 mod webp_encoding;
 
@@ -258,7 +259,7 @@ impl Compressor {
                         view.refresh_destination_exists(cx);
                         cx.notify();
                     } else {
-                        view.add_paths(paths, cx);
+                        view.add_paths(paths, 0, cx);
                     }
                 });
             }
@@ -273,7 +274,25 @@ impl Compressor {
         .detach();
     }
 
-    fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn paste_paths(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.message = "请先复制文件或文件夹的完整路径".into();
+            cx.notify();
+            return;
+        };
+        let (paths, unrecognized) = path_import::clipboard_paths(&text);
+        if paths.is_empty() {
+            self.message = "剪贴板中没有可识别的本机路径".into();
+            cx.notify();
+            return;
+        }
+        self.add_paths(paths, unrecognized, cx);
+    }
+
+    fn add_paths(&mut self, paths: Vec<PathBuf>, unrecognized: usize, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -308,6 +327,13 @@ impl Compressor {
                 } else {
                     String::new()
                 };
+                if unrecognized > 0 {
+                    if view.message.is_empty() {
+                        view.message = format!("新增 {added} 张");
+                    }
+                    view.message
+                        .push_str(&format!(" · {unrecognized} 行路径无法识别"));
+                }
                 cx.notify();
             });
         })

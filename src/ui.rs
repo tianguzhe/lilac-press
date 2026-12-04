@@ -55,7 +55,7 @@ impl Render for Compressor {
             .bg(rgb(CANVAS))
             .when(cfg!(target_os = "macos"), |root| root.pt(px(26.)))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                view.add_paths(paths.paths().to_vec(), cx);
+                view.add_paths(paths.paths().to_vec(), 0, cx);
             }))
             .child(
                 div()
@@ -138,6 +138,15 @@ impl Compressor {
                                 can_edit,
                                 cx.listener(|view, _, _, cx| view.pick(Picker::Folder, cx)),
                             ))
+                            .child(
+                                button(
+                                    "粘贴路径",
+                                    ButtonStyle::Secondary,
+                                    can_edit,
+                                    cx.listener(|view, _, _, cx| view.paste_paths(cx)),
+                                )
+                                .when(can_edit, |button| button.text_color(rgb(ACCENT))),
+                            )
                             .when(count > 0, |row| {
                                 row.child(button(
                                     "清空",

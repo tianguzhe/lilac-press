@@ -33,7 +33,7 @@ impl Quality {
     fn method(self) -> u8 {
         match self {
             Self::Balanced => 2,
-            Self::Smaller => 4,
+            Self::Smaller => 3,
         }
     }
 
@@ -369,7 +369,6 @@ fn encode(
     preset: Quality,
 ) -> Result<Encoding, String> {
     if let Mode::Lossy(quality) = mode {
-        // Balanced uses method 2 to keep batches fast; Smaller uses method 4 for higher compression.
         let config = Config::new(f32::from(quality)).with_method(preset.method());
         let mut encoder = Encoder::new(config);
         if let Some(profile) = profile {

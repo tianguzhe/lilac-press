@@ -34,10 +34,22 @@ impl Quality {
         (Self::Smaller, "更小", "优先缩小体积"),
     ];
 
-    fn limits(self) -> ([u8; 3], f32, u8) {
+    fn limits(self) -> QualityLimits {
         match self {
-            Self::Balanced => ([75, 84, 95], 8.0, 24),
-            Self::Smaller => ([60, 75, 88], 10.0, 29),
+            Self::Balanced => QualityLimits {
+                steps: [75, 84, 95],
+                mean_limit: 8.0,
+                local_limit: 24,
+                dark_error_limit: 9,
+                dark_step_limit: 6,
+            },
+            Self::Smaller => QualityLimits {
+                steps: [60, 74, 84],
+                mean_limit: 10.0,
+                local_limit: 29,
+                dark_error_limit: 11,
+                dark_step_limit: 7,
+            },
         }
     }
 
@@ -71,6 +83,15 @@ impl Quality {
             Self::Balanced | Self::Smaller => 2,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct QualityLimits {
+    steps: [u8; 3],
+    mean_limit: f32,
+    local_limit: u8,
+    dark_error_limit: u16,
+    dark_step_limit: i16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,9 +292,12 @@ pub fn compress(
             let grew_over_source = options
                 .source_bytes
                 .is_some_and(|size| lossless.data.len() as u64 >= size);
-            // Accept lossless directly when it already shrank below source and is compact (<=1 bpp),
-            // which is typical of crisp UI/table screenshots and flat graphics.
-            let compact_lossless = (lossless.data.len() as u64).saturating_mul(8) <= pixel_count;
+            // Accept lossless directly only when it shrank below source and is genuinely compact
+            // (<=2 KB or <=0.25 bpp, typical of crisp UI/table screenshots and flat icons).
+            // Shaded icons/graphics above 0.25 bpp (e.g. 1024x1024 glossy app icons) also race
+            // against lossy + lossless alpha so they don't get stuck in bloated lossless output.
+            let compact_lossless = lossless.data.len() <= 2048
+                || (lossless.data.len() as u64).saturating_mul(32) <= pixel_count;
             if !grew_over_source && compact_lossless {
                 return Ok(lossless);
             }
@@ -543,7 +567,8 @@ fn try_lossy(
     if source.width == 0 || source.height == 0 {
         return Ok(LossyOutcome::QualityFailed);
     }
-    let (quality_steps, mean_limit, local_limit) = options.preset.limits();
+    let limits = options.preset.limits();
+    let quality_steps = limits.steps;
     let yuv = prepare_yuv420(source);
     let alph_payload = if source.has_transparency {
         Some(alpha::encode_alpha_chunk(
@@ -634,12 +659,8 @@ fn try_lossy(
         };
 
         if fits(final_len) {
-            let quality_ok = check_quality_from_recon(
-                source,
-                &output.reconstruction,
-                mean_limit,
-                local_limit,
-            );
+            let quality_ok =
+                check_quality_from_recon(source, &output.reconstruction, limits);
             if quality_ok {
                 let candidate = finalize_candidate(output.data, quality)?;
                 if smaller_than_source(candidate.data.len()) {
@@ -1177,8 +1198,7 @@ fn yuv420_fancy_rgb(recon: &Yuv420Buf, x: u32, y: u32) -> [u8; 3] {
 fn check_quality_from_recon(
     source: PixelView<'_>,
     recon: &Yuv420Buf,
-    mean_limit: f32,
-    local_limit: u8,
+    limits: QualityLimits,
 ) -> bool {
     if source.width == 0
         || source.height == 0
@@ -1187,18 +1207,12 @@ fn check_quality_from_recon(
     {
         return false;
     }
-    check_sampled_pixels(
-        source,
-        mean_limit,
-        local_limit,
-        |x, y| yuv420_fancy_rgb(recon, x, y),
-    )
+    check_sampled_pixels(source, limits, |x, y| yuv420_fancy_rgb(recon, x, y))
 }
 
 fn check_sampled_pixels(
     source: PixelView<'_>,
-    mean_limit: f32,
-    local_limit: u8,
+    limits: QualityLimits,
     sample_output_rgb: impl Fn(u32, u32) -> [u8; 3],
 ) -> bool {
     let mut samples = 0u32;
@@ -1222,7 +1236,7 @@ fn check_sampled_pixels(
             (u16::from(color_difference(&original_rgb, &output)) * u16::from(alpha) + 127) / 255;
         samples += 1;
         error_sum += u32::from(error);
-        local_errors += u32::from(error > u16::from(local_limit));
+        local_errors += u32::from(error > u16::from(limits.local_limit));
         if x == right || y == bottom {
             border_samples += 1;
             border_errors += u32::from(error > 32);
@@ -1246,14 +1260,14 @@ fn check_sampled_pixels(
                         i16::from(original_neighbor[channel]) - i16::from(original_rgb[channel]);
                     let output_step =
                         i16::from(output_neighbor[channel]) - i16::from(output[channel]);
-                    (original_step - output_step).abs() > 6
+                    (original_step - output_step).abs() > limits.dark_step_limit
                 })
             });
-            dark_errors += u32::from(error > 9 || discontinuity);
+            dark_errors += u32::from(error > limits.dark_error_limit || discontinuity);
         }
     }
 
-    error_sum as f32 <= mean_limit * samples as f32
+    error_sum as f32 <= limits.mean_limit * samples as f32
         && local_errors * 20 <= samples
         && dark_errors <= (samples / 100).max(4)
         && border_errors * 12 <= border_samples
@@ -1379,8 +1393,7 @@ mod tests {
         });
         assert!(!check_sampled_pixels(
             PixelView::from_rgb(&source),
-            8.0,
-            24,
+            Quality::Balanced.limits(),
             |x, y| banded.get_pixel(x, y).0,
         ));
     }
@@ -1509,8 +1522,7 @@ mod tests {
         assert!(check_quality_from_recon(
             PixelView::from_rgba(&source, true),
             &output.reconstruction,
-            8.0,
-            24,
+            Quality::Balanced.limits(),
         ));
     }
 

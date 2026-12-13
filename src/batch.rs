@@ -3,7 +3,6 @@ use image::{
     codecs::{png::PngDecoder, webp::WebPDecoder},
     metadata::Orientation,
 };
-use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -11,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -229,26 +228,46 @@ pub fn compress_batch_stream(
         HashSet::new()
     };
     let budget = MemoryBudget::new(MAX_CONCURRENT_MEMORY_BYTES);
-    batch
+    // Dynamic LPT (largest-file-first) scheduling launches heavy 4K/2K images immediately on
+    // separate workers so tail latency is not dominated by a big straggler near the end.
+    let mut order: Vec<(usize, u64)> = batch
         .files
-        .par_iter()
+        .iter()
         .enumerate()
-        .for_each(|(index, source)| {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = if conflicts.contains(source) {
-                FileResult::Skipped {
-                    reason: "原地输出与队列中的图片重名".into(),
+        .map(|(index, path)| {
+            let size = fs::metadata(path).map_or(0, |meta| meta.len());
+            (index, size)
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let next = AtomicUsize::new(0);
+    let workers = rayon::current_num_threads().min(order.len()).max(1);
+    rayon::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|_| loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-            } else {
-                let Some(result) = compress_file(source, batch, cancel, &budget) else {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(index, _)) = order.get(pos) else {
                     return;
                 };
-                result
-            };
-            on_result(index, result);
-        });
+                let source = &batch.files[index];
+                let result = if conflicts.contains(source) {
+                    FileResult::Skipped {
+                        reason: "原地输出与队列中的图片重名".into(),
+                    }
+                } else {
+                    let Some(result) = compress_file(source, batch, cancel, &budget) else {
+                        return;
+                    };
+                    result
+                };
+                on_result(index, result);
+            });
+        }
+    });
 }
 
 fn in_place_conflicts(files: &[PathBuf], min_size_bytes: u64) -> HashSet<&PathBuf> {
@@ -360,7 +379,7 @@ fn compress_file(
         });
     }
 
-    let ((image, profile), _permit) = match decode_image(reader, batch.in_place, cancel, budget) {
+    let ((image, profile), permit) = match decode_image(reader, batch.in_place, cancel, budget) {
         Ok(DecodeOutcome::Decoded(decoded, permit)) => (decoded, permit),
         Ok(DecodeOutcome::Animated) => {
             return Some(FileResult::Skipped {
@@ -385,6 +404,8 @@ fn compress_file(
         Ok(result) => result,
         Err(error) => return Some(FileResult::Failed { reason: error }),
     };
+    // Decoded pixel buffers have been dropped; release the memory reservation before disk I/O.
+    drop(permit);
     if cancel.load(Ordering::Relaxed) {
         return None;
     }

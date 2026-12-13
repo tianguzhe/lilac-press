@@ -245,26 +245,28 @@ pub fn compress_batch_stream(
     let workers = rayon::current_num_threads().min(order.len()).max(1);
     rayon::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|_| loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let pos = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&(index, _)) = order.get(pos) else {
-                    return;
-                };
-                let source = &batch.files[index];
-                let result = if conflicts.contains(source) {
-                    FileResult::Skipped {
-                        reason: "原地输出与队列中的图片重名".into(),
+            scope.spawn(|_| {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
                     }
-                } else {
-                    let Some(result) = compress_file(source, batch, cancel, &budget) else {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(index, _)) = order.get(pos) else {
                         return;
                     };
-                    result
-                };
-                on_result(index, result);
+                    let source = &batch.files[index];
+                    let result = if conflicts.contains(source) {
+                        FileResult::Skipped {
+                            reason: "原地输出与队列中的图片重名".into(),
+                        }
+                    } else {
+                        let Some(result) = compress_file(source, batch, cancel, &budget) else {
+                            return;
+                        };
+                        result
+                    };
+                    on_result(index, result);
+                }
             });
         }
     });

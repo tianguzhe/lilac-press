@@ -580,11 +580,8 @@ fn try_lossy(
         None
     };
 
-    let smaller_than_source = |len: usize| {
-        options
-            .source_bytes
-            .is_none_or(|size| (len as u64) < size)
-    };
+    let smaller_than_source =
+        |len: usize| options.source_bytes.is_none_or(|size| (len as u64) < size);
     let fits = |len: usize| !options.must_shrink || smaller_than_source(len);
 
     let mut size_retry = [quality_steps[0].saturating_sub(6)];
@@ -594,24 +591,17 @@ fn try_lossy(
     let mut smallest_lossy: Option<Encoding> = None;
     let mut rejected_for_size = false;
 
-    let finalize_candidate =
-        |vp8_webp: Vec<u8>, quality: u8| -> Result<Encoding, String> {
-            let data = if let Some(alph) = alph_payload.as_deref() {
-                mux_vp8_with_alpha(
-                    &vp8_webp,
-                    source.width,
-                    source.height,
-                    alph,
-                    profile,
-                )?
-            } else {
-                vp8_webp
-            };
-            Ok(Encoding {
-                data,
-                mode: Mode::Lossy(quality),
-            })
+    let finalize_candidate = |vp8_webp: Vec<u8>, quality: u8| -> Result<Encoding, String> {
+        let data = if let Some(alph) = alph_payload.as_deref() {
+            mux_vp8_with_alpha(&vp8_webp, source.width, source.height, alph, profile)?
+        } else {
+            vp8_webp
         };
+        Ok(Encoding {
+            data,
+            mode: Mode::Lossy(quality),
+        })
+    };
 
     let record_lossy = |candidate: Encoding,
                         fallback_lossy: &mut Option<Encoding>,
@@ -659,8 +649,7 @@ fn try_lossy(
         };
 
         if fits(final_len) {
-            let quality_ok =
-                check_quality_from_recon(source, &output.reconstruction, limits);
+            let quality_ok = check_quality_from_recon(source, &output.reconstruction, limits);
             if quality_ok {
                 let candidate = finalize_candidate(output.data, quality)?;
                 if smaller_than_source(candidate.data.len()) {
@@ -722,9 +711,7 @@ fn try_lossy(
     {
         return Ok(LossyOutcome::Selected(candidate));
     }
-    if rejected_for_size
-        && let Some(smallest) = smallest_lossy
-    {
+    if rejected_for_size && let Some(smallest) = smallest_lossy {
         return Ok(LossyOutcome::TooLarge(smallest));
     }
     Ok(LossyOutcome::QualityFailed)
@@ -1245,10 +1232,7 @@ fn check_sampled_pixels(
         if alpha == 255 && is_dark(&original_rgb) && neighborhood_step(source, x, y) <= 3 {
             // Compare signed steps at native resolution so introduced band edges
             // and color shifts in shadows contribute even when mean error is low.
-            let neighbors = [
-                ((x + 1).min(right), y),
-                (x, (y + 1).min(bottom)),
-            ];
+            let neighbors = [((x + 1).min(right), y), (x, (y + 1).min(bottom))];
             let discontinuity = neighbors.into_iter().any(|(nx, ny)| {
                 let original_neighbor = source.pixel_rgba(nx, ny);
                 if original_neighbor[3] != 255 {

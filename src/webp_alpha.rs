@@ -77,7 +77,8 @@ fn choose_filter(pixels: &[[u8; 4]], width: usize, height: usize) -> (u8, bool) 
             } else if x == 0 {
                 (above, above, above)
             } else {
-                let grad = (i16::from(left) + i16::from(above) - i16::from(diag)).clamp(0, 255) as u8;
+                let grad =
+                    (i16::from(left) + i16::from(above) - i16::from(diag)).clamp(0, 255) as u8;
                 (left, above, grad)
             };
 
@@ -125,11 +126,7 @@ fn apply_filter(
         for x in 0..width {
             let a = pixels[row + x][3];
             let pred = if y == 0 {
-                if x == 0 {
-                    0
-                } else {
-                    pixels[row + x - 1][3]
-                }
+                if x == 0 { 0 } else { pixels[row + x - 1][3] }
             } else if x == 0 {
                 pixels[prev_row][3]
             } else {
@@ -290,10 +287,7 @@ mod tests {
 
         for (name, source) in cases {
             let (w, h) = source.dimensions();
-            let rgb: Vec<u8> = source
-                .pixels()
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect();
+            let rgb: Vec<u8> = source.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let vp8_webp = Encoder::new(Config::new(75.0).with_method(2))
                 .encode_rgb(w, h, &rgb)
                 .unwrap();
